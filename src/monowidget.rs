@@ -17,10 +17,7 @@ const TICK: Duration = Duration::from_secs(30);
 const RESUB: Duration = Duration::from_secs(120);
 
 pub fn spawn(ctx: Arc<Ctx>) {
-    let ws = ctx.clone();
-    std::thread::spawn(move || run(ws));
-    let bal = ctx.clone();
-    std::thread::spawn(move || balance_loop(bal));
+    std::thread::spawn(move || run(ctx));
 }
 
 fn run(ctx: Arc<Ctx>) {
@@ -113,7 +110,6 @@ fn handle(ctx: &Arc<Ctx>, text: &str) {
         }
         match st.auc.intake(&donor, uah, &lot_text, "monobank", "") {
             Ok(_) => {
-                st.widget_ws_sum += kop.round() as i64;
                 log(&format!("monobank widget: {:.0} from {} (id {})", uah, donor, id));
             }
             Err(e) => log(&format!("monobank widget: {:.0} from {} skipped - {}", uah, donor, e)),
@@ -124,55 +120,6 @@ fn handle(ctx: &Arc<Ctx>, text: &str) {
 
 /// Balance reconciliation: catches alerts the socket missed (offline, competing
 /// widget page). WS items are added to `widget_ws_sum` first, so nothing counts twice.
-fn donatello_covers(enabled: bool, channel: &str, token: &str) -> bool {
-    enabled && !channel.trim().is_empty() && !token.is_empty()
-}
-
-fn balance_loop(ctx: Arc<Ctx>) {
-    loop {
-        // /bank/jar is rate limited to roughly one request per five minutes per IP
-        std::thread::sleep(Duration::from_secs(300));
-        let (on, jar, covered) = {
-            let c = ctx.cfg.lock().unwrap();
-            (c.mono_widget_enabled, c.mono_widget_jar.trim().to_string(), donatello_covers(c.donatello_enabled, &c.channel, &crate::bot::token()))
-        };
-        if !on || jar.is_empty() { continue; }
-        let Ok((_title, cur)) = crate::mono::public_jar(&jar) else { continue };
-        let min = ctx.cfg.lock().unwrap().min_bid;
-        let mut st = ctx.state.lock().unwrap();
-        if st.widget_jar != jar {
-            st.widget_jar = jar.clone();
-            st.widget_seen = 0;
-            st.widget_balance = cur;
-            st.widget_ws_sum = 0;
-            drop(st);
-            log(&format!("monobank widget: balance baseline {:.0} for {}", cur as f64 / 100.0, jar));
-            continue;
-        }
-        if st.widget_seen == 0 {
-            st.widget_seen = 1;
-            st.widget_balance = cur;
-            st.widget_ws_sum = 0;
-            drop(st);
-            log(&format!("monobank widget: balance baseline {:.0} for {}", cur as f64 / 100.0, jar));
-            continue;
-        }
-        let expected = st.widget_balance + st.widget_ws_sum;
-        let mut changed = false;
-        if cur > expected && !covered {
-            let uah = (cur - expected) as f64 / 100.0;
-            if uah >= min && st.auc.intake("Monobank", uah, "", "monobank", "").is_ok() {
-                log(&format!("monobank widget: +{:.0} by balance (no alert)", uah));
-                changed = true;
-            }
-        }
-        st.widget_balance = cur;
-        st.widget_ws_sum = 0;
-        drop(st);
-        if changed { ctx.save_state(); }
-    }
-}
-
 /// The widget alert shows "Від: Ілля Г." — that is the donor, not the lot text.
 fn split_desc(s: &str) -> (String, String) {
     let t = s.trim();
@@ -203,7 +150,7 @@ fn b64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{b64, donatello_covers, split_desc};
+    use super::{b64, split_desc};
     #[test]
     fn base64_without_padding() {
         assert_eq!(b64(b"hello"), "aGVsbG8");
@@ -215,12 +162,5 @@ mod tests {
         assert_eq!(split_desc("Від: Ілля Г."), ("Ілля Г.".to_string(), String::new()));
         assert_eq!(split_desc("From: Ivan"), ("Ivan".to_string(), String::new()));
         assert_eq!(split_desc("на піцу"), ("Monobank".to_string(), "на піцу".to_string()));
-    }
-    #[test]
-    fn donatello_coverage_needs_running_source() {
-        assert!(donatello_covers(true, "123", "token"));
-        assert!(!donatello_covers(false, "123", "token"));
-        assert!(!donatello_covers(true, "", "token"));
-        assert!(!donatello_covers(true, "123", ""));
     }
 }
