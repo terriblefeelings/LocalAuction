@@ -701,13 +701,16 @@ mod tests {
         s.make_lot("test123", true);
         let id = s.lots[0].id.clone();
         s.confirmed_lots.push(id);
-        // the bank copy of a Donatello donation is always ignored
+        // the bank copy carries the code even when it arrives first - ignore it
         assert!(s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "monobank", "").is_err());
         assert_eq!(s.lots[0].total, 0.0);
-        // Donatello itself counts, and the code is stripped from the lot text
-        s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "discord", "").unwrap();
+        // the Donatello message has no code and counts normally
+        s.intake("Ivan", 100.0, "test123", "discord", "").unwrap();
         assert_eq!(s.lots[0].total, 100.0);
         assert_eq!(s.log[0].user_input, "test123");
+        // the same coded bank copy arriving later is still ignored
+        assert!(s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "monobank", "").is_err());
+        assert_eq!(s.lots[0].total, 100.0);
         // a direct Monobank donation without a code still counts
         s.intake("Petro", 50.0, "test123", "monobank", "").unwrap();
         assert_eq!(s.lots[0].total, 150.0);
