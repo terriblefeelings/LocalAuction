@@ -100,6 +100,7 @@ pub struct AuctionState {
     #[serde(default)] pub winner: Option<Bid>,
     #[serde(default)] pub settings: AuctionSettings,
     #[serde(default)] pub seen: Vec<String>, // redemption ids (dedup)
+    #[serde(default)] pub seen_codes: Vec<String>, // Donatello donation codes (cross-source dedup)
     /// lots whose first bid was approved; auto mode trusts them from then on
     #[serde(default)] pub confirmed_lots: Vec<String>,
 }
@@ -109,7 +110,7 @@ impl Default for AuctionState {
     fn default() -> Self {
         AuctionState { status: d_idle(), running: false, ends_at: 0, remaining_ms: d_timer_ms(), total_ms: d_timer_ms(),
             lots: Vec::new(), pending: Vec::new(), declined: Vec::new(), log: Vec::new(), winner: None, settings: AuctionSettings::default(), seen: Vec::new(),
-            confirmed_lots: Vec::new() }
+            seen_codes: Vec::new(), confirmed_lots: Vec::new() }
     }
 }
 
@@ -173,6 +174,21 @@ pub fn split_sign(input: &str, enabled: bool) -> (i8, String) {
     (1, input.to_string())
 }
 
+/// Donatello appends a random code to the payment comment, e.g. `test123 (d6c-b682491)`.
+/// Returns the text without the trailing code and the code itself (lowercase).
+pub fn split_code(input: &str) -> (String, Option<String>) {
+    let t = input.trim_end();
+    if !t.ends_with(')') { return (input.to_string(), None); }
+    let Some(open) = t.rfind('(') else { return (input.to_string(), None) };
+    let inner = &t[open + 1..t.len() - 1];
+    let Some((a, b)) = inner.split_once('-') else { return (input.to_string(), None) };
+    let ok = a.len() >= 2 && b.len() >= 4
+        && a.chars().all(|c| c.is_ascii_alphanumeric())
+        && b.chars().all(|c| c.is_ascii_alphanumeric());
+    if !ok { return (input.to_string(), None); }
+    (t[..open].trim_end().to_string(), Some(inner.to_ascii_lowercase()))
+}
+
 /// find the best lot for a raw input: exact number, exact name, alias, then fuzzy (>= FUZZY_MIN)
 pub fn match_lot<'a>(lots: &'a [Lot], input: &str) -> Option<&'a Lot> {
     let raw = input.trim(); let n = norm(raw); if n.is_empty() { return None; }
@@ -232,10 +248,17 @@ impl AuctionState {
             if self.seen.len() > 2000 { self.seen.remove(0); }
         }
 
-        let matched = match_lot(&self.lots, user_input).map(|l| (l.id.clone(), l.title.clone()));
+        let (text, code) = if is_donation { split_code(user_input) } else { (user_input.to_string(), None) };
+        if let Some(code) = code {
+            if self.seen_codes.iter().any(|x| x == &code) { return Err("duplicate donation".into()); }
+            self.seen_codes.push(code);
+            if self.seen_codes.len() > 2000 { self.seen_codes.remove(0); }
+        }
+
+        let matched = match_lot(&self.lots, &text).map(|l| (l.id.clone(), l.title.clone()));
         let mut bid = Bid { id: uid(), lot_id: matched.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
             lot_title: matched.as_ref().map(|m| m.1.clone()).unwrap_or_default(), username: username.to_string(),
-            source: source.to_string(), amount, redemption_id: redemption_id.to_string(), user_input: user_input.to_string(), at: now_ms(), immune_block: false };
+            source: source.to_string(), amount, redemption_id: redemption_id.to_string(), user_input: text, at: now_ms(), immune_block: false };
 
         if amount < 0.0 {
             let (immune, enough) = matched.as_ref()
@@ -669,6 +692,26 @@ mod tests {
         s.remaining_ms = 200_000; // below the cap
         s.manual_adjust(&b, 10.0);
         assert_eq!(s.remaining_ms, 210_000);
+    }
+    #[test] fn donation_code_is_split() {
+        assert_eq!(split_code("test123 (d6c-b682491)"), ("test123".to_string(), Some("d6c-b682491".to_string())));
+        assert_eq!(split_code("  lot 2 (ABC-123456) "), ("  lot 2".to_string(), Some("abc-123456".to_string())));
+        assert_eq!(split_code("no code"), ("no code".to_string(), None));
+        assert_eq!(split_code("(x-y)"), ("(x-y)".to_string(), None));
+    }
+    #[test] fn donation_code_dedupes_across_sources() {
+        let mut s = AuctionState::default();
+        s.settings.mode = "auto".into();
+        s.make_lot("test123", true);
+        let id = s.lots[0].id.clone();
+        s.confirmed_lots.push(id);
+        s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "discord", "").unwrap();
+        assert_eq!(s.lots[0].total, 100.0);
+        assert_eq!(s.log[0].user_input, "test123");
+        assert!(s.intake("Ivan", 100.0, "test123 (D6C-B682491)", "monobank", "").is_err());
+        assert_eq!(s.lots[0].total, 100.0);
+        s.intake("Ivan", 50.0, "test123", "monobank", "").unwrap();
+        assert_eq!(s.lots[0].total, 150.0); // no code - not treated as a duplicate
     }
     #[test] fn filters_dedup_totals() {
         let mut s = st();
