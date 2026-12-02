@@ -357,8 +357,10 @@ fn ingest_mono(st: &mut State, items: Vec<mono::StatementItem>, min_bid: f64, zb
         let msg = tx.comment.clone().unwrap_or_default();
         let (sign, text) = crate::auction::split_sign(&msg, zbiruk);
         let signed = uah * sign as f64;
-        if auc.intake(&donor, signed, &text, "monobank", "").is_ok() {
-            added.push(format!("monobank: {:.0} from {} ({})", signed, donor, text.trim()));
+        match auc.intake(&donor, signed, &text, "monobank", "") {
+            Ok(_) => added.push(format!("monobank: {:.0} from {} ({})", signed, donor, text.trim())),
+            Err(e) if e == "donatello duplicate" => log(&format!("monobank: ignored {:.0} from {} (donatello duplicate)", uah, donor)),
+            Err(_) => {}
         }
     }
     added

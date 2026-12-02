@@ -100,7 +100,6 @@ pub struct AuctionState {
     #[serde(default)] pub winner: Option<Bid>,
     #[serde(default)] pub settings: AuctionSettings,
     #[serde(default)] pub seen: Vec<String>, // redemption ids (dedup)
-    #[serde(default)] pub seen_codes: Vec<String>, // Donatello donation codes (cross-source dedup)
     /// lots whose first bid was approved; auto mode trusts them from then on
     #[serde(default)] pub confirmed_lots: Vec<String>,
 }
@@ -110,7 +109,7 @@ impl Default for AuctionState {
     fn default() -> Self {
         AuctionState { status: d_idle(), running: false, ends_at: 0, remaining_ms: d_timer_ms(), total_ms: d_timer_ms(),
             lots: Vec::new(), pending: Vec::new(), declined: Vec::new(), log: Vec::new(), winner: None, settings: AuctionSettings::default(), seen: Vec::new(),
-            seen_codes: Vec::new(), confirmed_lots: Vec::new() }
+            confirmed_lots: Vec::new() }
     }
 }
 
@@ -249,11 +248,8 @@ impl AuctionState {
         }
 
         let (text, code) = if is_donation { split_code(user_input) } else { (user_input.to_string(), None) };
-        if let Some(code) = code {
-            if self.seen_codes.iter().any(|x| x == &code) { return Err("duplicate donation".into()); }
-            self.seen_codes.push(code);
-            if self.seen_codes.len() > 2000 { self.seen_codes.remove(0); }
-        }
+        // Donatello puts its code into the bank comment; that donation is already posted by Donatello.
+        if source == "monobank" && code.is_some() { return Err("donatello duplicate".into()); }
 
         let matched = match_lot(&self.lots, &text).map(|l| (l.id.clone(), l.title.clone()));
         let mut bid = Bid { id: uid(), lot_id: matched.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
@@ -699,19 +695,22 @@ mod tests {
         assert_eq!(split_code("no code"), ("no code".to_string(), None));
         assert_eq!(split_code("(x-y)"), ("(x-y)".to_string(), None));
     }
-    #[test] fn donation_code_dedupes_across_sources() {
+    #[test] fn donatello_code_skips_monobank_copy() {
         let mut s = AuctionState::default();
         s.settings.mode = "auto".into();
         s.make_lot("test123", true);
         let id = s.lots[0].id.clone();
         s.confirmed_lots.push(id);
+        // the bank copy of a Donatello donation is always ignored
+        assert!(s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "monobank", "").is_err());
+        assert_eq!(s.lots[0].total, 0.0);
+        // Donatello itself counts, and the code is stripped from the lot text
         s.intake("Ivan", 100.0, "test123 (d6c-b682491)", "discord", "").unwrap();
         assert_eq!(s.lots[0].total, 100.0);
         assert_eq!(s.log[0].user_input, "test123");
-        assert!(s.intake("Ivan", 100.0, "test123 (D6C-B682491)", "monobank", "").is_err());
-        assert_eq!(s.lots[0].total, 100.0);
-        s.intake("Ivan", 50.0, "test123", "monobank", "").unwrap();
-        assert_eq!(s.lots[0].total, 150.0); // no code - not treated as a duplicate
+        // a direct Monobank donation without a code still counts
+        s.intake("Petro", 50.0, "test123", "monobank", "").unwrap();
+        assert_eq!(s.lots[0].total, 150.0);
     }
     #[test] fn filters_dedup_totals() {
         let mut s = st();
