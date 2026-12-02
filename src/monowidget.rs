@@ -124,13 +124,17 @@ fn handle(ctx: &Arc<Ctx>, text: &str) {
 
 /// Balance reconciliation: catches alerts the socket missed (offline, competing
 /// widget page). WS items are added to `widget_ws_sum` first, so nothing counts twice.
+fn donatello_covers(enabled: bool, channel: &str, token: &str) -> bool {
+    enabled && !channel.trim().is_empty() && !token.is_empty()
+}
+
 fn balance_loop(ctx: Arc<Ctx>) {
     loop {
         // /bank/jar is rate limited to roughly one request per five minutes per IP
         std::thread::sleep(Duration::from_secs(300));
-        let (on, jar) = {
+        let (on, jar, covered) = {
             let c = ctx.cfg.lock().unwrap();
-            (c.mono_widget_enabled, c.mono_widget_jar.trim().to_string())
+            (c.mono_widget_enabled, c.mono_widget_jar.trim().to_string(), donatello_covers(c.donatello_enabled, &c.channel, &crate::bot::token()))
         };
         if !on || jar.is_empty() { continue; }
         let Ok((_title, cur)) = crate::mono::public_jar(&jar) else { continue };
@@ -155,7 +159,7 @@ fn balance_loop(ctx: Arc<Ctx>) {
         }
         let expected = st.widget_balance + st.widget_ws_sum;
         let mut changed = false;
-        if cur > expected {
+        if cur > expected && !covered {
             let uah = (cur - expected) as f64 / 100.0;
             if uah >= min && st.auc.intake("Monobank", uah, "", "monobank", "").is_ok() {
                 log(&format!("monobank widget: +{:.0} by balance (no alert)", uah));
@@ -199,7 +203,7 @@ fn b64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{b64, split_desc};
+    use super::{b64, donatello_covers, split_desc};
     #[test]
     fn base64_without_padding() {
         assert_eq!(b64(b"hello"), "aGVsbG8");
@@ -211,5 +215,12 @@ mod tests {
         assert_eq!(split_desc("Від: Ілля Г."), ("Ілля Г.".to_string(), String::new()));
         assert_eq!(split_desc("From: Ivan"), ("Ivan".to_string(), String::new()));
         assert_eq!(split_desc("на піцу"), ("Monobank".to_string(), "на піцу".to_string()));
+    }
+    #[test]
+    fn donatello_coverage_needs_running_source() {
+        assert!(donatello_covers(true, "123", "token"));
+        assert!(!donatello_covers(false, "123", "token"));
+        assert!(!donatello_covers(true, "", "token"));
+        assert!(!donatello_covers(true, "123", ""));
     }
 }
